@@ -1,0 +1,126 @@
+import { useState } from "react";
+import Head from "next/head";
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import Stripe from "stripe";
+import { insertToken, getToken, markTokenUsed } from "../lib/db";
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: "2023-08-16" });
+
+// Example products
+const products = [
+  { id: 1, title: "Ebook: Master Productivity", price: 499, imageUrl: "/ebook.jpg", filePath: "sample-ebook.pdf" },
+  { id: 2, title: "Template Pack: Notion Dashboards", price: 999, imageUrl: "/notion.jpg", filePath: "notion-pack.zip" },
+];
+
+export default function Home({ query }) {
+  const [loading, setLoading] = useState(false);
+
+  async function handleCheckout(product) {
+    setLoading(true);
+    const res = await fetch("/api/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(product),
+    });
+    const data = await res.json();
+    window.location.href = data.url;
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-50">
+      <Head>
+        <title>Digital Store</title>
+        <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet"/>
+      </Head>
+      <h1 className="text-3xl font-bold text-center py-6">💾 Digital Store</h1>
+
+      {query?.success && query?.download ? (
+        <div className="text-center p-6 bg-green-100 rounded-xl mx-6">
+          <h2 className="text-xl font-bold text-green-700">✅ Payment Successful!</h2>
+          <a
+            href={query.download}
+            className="mt-4 inline-block bg-blue-600 text-white px-4 py-2 rounded-lg"
+          >
+            Download Your File
+          </a>
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 px-6 mt-6">
+        {products.map((p) => (
+          <div key={p.id} className="bg-white shadow-md rounded-xl p-4 text-center">
+            <img src={p.imageUrl} className="w-full h-40 object-cover rounded-md" />
+            <h2 className="mt-2 font-semibold">{p.title}</h2>
+            <p className="text-gray-500">${p.price / 100}</p>
+            <button
+              disabled={loading}
+              onClick={() => handleCheckout(p)}
+              className="mt-3 bg-blue-600 text-white px-4 py-2 rounded-lg"
+            >
+              {loading ? "Loading..." : "Buy Now"}
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ✅ Server-Side Props
+export async function getServerSideProps({ query }) {
+  return { props: { query } };
+}
+
+export const config = {
+  api: { bodyParser: true },
+};
+
+// ✅ API handler
+export async function handler(req, res) {
+  if (req.url === "/api/checkout" && req.method === "POST") {
+    const product = req.body;
+    const token = crypto.randomBytes(16).toString("hex");
+
+    insertToken(token, product.filePath);
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            product_data: { name: product.title },
+            unit_amount: product.price,
+          },
+          quantity: 1,
+        },
+      ],
+      success_url: `${req.headers.origin}/?success=true&download=/api/download?token=${token}`,
+      cancel_url: `${req.headers.origin}/?canceled=true`,
+    });
+
+    return res.status(200).json({ url: session.url });
+  }
+
+  if (req.url.startsWith("/api/download") && req.method === "GET") {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const token = url.searchParams.get("token");
+
+    const dbToken = getToken(token);
+    if (!dbToken || dbToken.used) {
+      return res.status(403).json({ error: "Invalid or expired token" });
+    }
+
+    markTokenUsed(token);
+
+    const filePath = path.join(process.cwd(), "private", dbToken.file);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: "File not found" });
+    }
+
+    res.setHeader("Content-Disposition", `attachment; filename="${dbToken.file}"`);
+    fs.createReadStream(filePath).pipe(res);
+  }
+}
